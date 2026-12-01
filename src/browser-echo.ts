@@ -104,30 +104,47 @@ export type BrowserVerdict={ok:boolean;code:string;recipient?:string};
 // Any failure falls back to binding_absent: callers without a writer and
 // orgs where the flow already binds behave exactly as before.
 async function selfBind(read:Read,write:Write,scope:TenantScope,config:BrowserConfig,turn:{reference:string;conversationId:string;messageId:string;text:string},fields:string[],entries:Response,query:string):Promise<BrowserVerdict|null>{
+ const decide=(outcome:string,detail?:Record<string,unknown>)=>console.warn(JSON.stringify({event:'selfbind_decision',outcome,conversationId:String(turn.conversationId).slice(0,8),org:scope.orgId,channel:String(scope.channelId).slice(0,15),...(detail??{})}));
  try{
-  if(!entries.ok)return null;
+  if(!entries.ok){decide('entries_unavailable');return null;}
   const transcript:any=await entries.json();
   const entry=transcript.conversationEntries?.find((e:any)=>e.identifier===turn.messageId&&e.sender?.role==='EndUser');
-  if(entry?.messageText!==transcriptText(turn.text))return null;
-  const cols=['Id','Status','MessagingEndUserId',...fields].join(',');
+  if(entry?.messageText!==transcriptText(turn.text)){decide('transcript_proof_failed');return null;}
+  const cols=['Id','Status','MessagingEndUserId','CreatedDate',...fields].join(',');
   const lookup=`SELECT ${cols} FROM MessagingSession WHERE Conversation.ConversationIdentifier='${turn.conversationId}' AND MessagingChannelId='${scope.channelId}' ORDER BY CreatedDate ASC LIMIT 10`;
   const found=await read(`/services/data/${config.apiVersion}/query?q=${encodeURIComponent(lookup)}`);
-  if(!found.ok)return null;
+  if(!found.ok){decide('lookup_unavailable');return null;}
   const rows:any=await found.json();
   const records:any[]=Array.isArray(rows.records)?rows.records:[];
-  if(!records.length||records.some(r=>fields.some(f=>typeof r?.[f]==='string'&&r[f].length>0)))return null;
+  if(!records.length){decide('no_session_rows');return null;}
+  if(records.some(r=>fields.some(f=>typeof r?.[f]==='string'&&r[f].length>0))){decide('already_bound');return null;}
   const liveRows=records.filter(r=>r?.Status!=='Ended');
-  const row=liveRows.length===1?liveRows[0]:records.length===1?records[0]:null;
-  if(!row||!sfId.test(row.Id??''))return null;
+  let row:any=liveRows.length===1?liveRows[0]:records.length===1?records[0]:null;
+  if(!row&&liveRows.length>1){
+    // Reconnect churn duplicates sessions (proven live 2026-11-29: EVERY
+    // widget conversation carries exactly 2 live unbound rows); refusing
+    // all of them parks every widget turn on binding_absent forever. Same
+    // end user on every row proves duplicates, not distinct parties
+    // (handoff visitor/agent pairs differ) — bind the newest live row.
+    // The re-verify below still requires exactly one stamped row, so a
+    // racing second claim fails safe back to binding_absent.
+    const party=liveRows[0]?.MessagingEndUserId;
+    if(typeof party==='string'&&party&&liveRows.every((r:any)=>r?.MessagingEndUserId===party)){
+      row=[...liveRows].sort((a:any,b:any)=>String(b?.CreatedDate??'').localeCompare(String(a?.CreatedDate??'')))[0]??null;
+      if(row)console.warn(JSON.stringify({event:'selfbind_multi_row',conversationId:turn.conversationId,rows:liveRows.length,bound:row.Id}));
+    }
+  }
+  if(!row||!sfId.test(row.Id??'')){decide('no_bindable_row',{records:records.length,live:liveRows.length});return null;}
   const patched=await write(`/services/data/${config.apiVersion}/sobjects/MessagingSession/${row.Id}`,JSON.stringify({[fields[0]]:turn.reference}));
-  if(!patched.ok)return null;
+  if(!patched.ok){decide('patch_rejected',{row:String(row.Id).slice(0,15)});return null;}
   const again=await read(`/services/data/${config.apiVersion}/query?q=${encodeURIComponent(query)}`);
-  if(!again.ok)return null;
+  if(!again.ok){decide('reverify_unavailable');return null;}
   const rebound:any=await again.json();
-  if(rebound.records?.length!==1)return null;
+  if(rebound.records?.length!==1){decide('reverify_count_mismatch',{count:Array.isArray(rebound.records)?rebound.records.length:-1});return null;}
   const recipient=rebound.records[0]?.MessagingEndUserId;
+  decide('bound',{row:String(row.Id).slice(0,15)});
   return {ok:true,code:'verified',...(validGuestId(recipient)?{recipient}:{})};
- }catch{return null;}
+ }catch{decide('threw');return null;}
 }
 export async function verifyBrowserTurn(read:Read,scope:TenantScope,config:BrowserConfig,turn:{reference:string;conversationId:string;messageId:string;text:string;knownEntries?:BrowserSyncEntry[]},write?:Write):Promise<BrowserVerdict>{
  const fields=(Array.isArray(config.visitorFields)&&config.visitorFields.length?config.visitorFields:[config.visitorField]).filter((f):f is string=>typeof f==='string'&&/^[A-Za-z][A-Za-z0-9_]*$/.test(f));
@@ -141,7 +158,8 @@ export async function verifyBrowserTurn(read:Read,scope:TenantScope,config:Brows
  const knownHit=Array.isArray(turn.knownEntries)?turn.knownEntries.some(e=>e?.messageId===turn.messageId&&typeof e?.text==='string'&&e.text===turn.text):false;
  const match=fields.map(f=>`${f}='${turn.reference}'`).join(' OR ');
  const query=`SELECT Id,MessagingEndUserId FROM MessagingSession WHERE Conversation.ConversationIdentifier='${turn.conversationId}' AND MessagingChannelId='${scope.channelId}' AND (${match}) LIMIT 1`;
- const [session,entries]=await Promise.all([read(`/services/data/${config.apiVersion}/query?q=${encodeURIComponent(query)}`),knownHit?Promise.resolve(null):read(entriesPath)]);if(!session.ok)throw Error('browser_binding_unavailable');
+ const [session,entries]=await Promise.all([read(`/services/data/${config.apiVersion}/query?q=${encodeURIComponent(query)}`),knownHit?Promise.resolve(null):read(entriesPath)]);
+ if(!session.ok){let detail='';try{detail=String(JSON.stringify(await (session as any).json?.().catch(()=>null))).slice(0,200);}catch{}console.warn(JSON.stringify({event:'browser_binding_unavailable',conversationId:String(turn.conversationId).slice(0,8),org:scope.orgId,status:(session as any)?.status??null,detail}));throw Error('browser_binding_unavailable');}
  const sessions:any=await session.json();
  if(sessions.records?.length!==1){
   if(write){

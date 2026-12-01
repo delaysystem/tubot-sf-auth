@@ -38,6 +38,10 @@ export interface RpcSigningEnv {
   AUTH_CALLER_KEY_DATA360_NEXT?: string;
   AUTH_CALLER_KEY_CONVERSATION_NEXT?: string;
   AUTH_CALLER_KEY_AGENTCODE_NEXT?: string;
+  /** Dedicated web-tester snapshot credential (agentcode caller only): the web
+   * worker signs saved-agent lookups with SF_AUTH_SNAPSHOT_CALLER_KEY, which
+   * must verify here. Absent = shared AGENTCODE keys only. */
+  AUTH_CALLER_KEY_AGENTCODE_SNAPSHOTS?: string;
   AUTH_RPC_WARN_MODE?: string;
   /** Transition only: accept legacy universal (org-less) envelopes. Unset = per-org only. */
   AUTH_RPC_ALLOW_LEGACY?: string;
@@ -63,6 +67,30 @@ const ORG_RE = /^[A-Za-z0-9]{15,18}$/;
 const MIN_KEY_LENGTH = 32;
 const TIMESTAMP_SKEW_SECONDS = 60;
 const NONCE_TTL_SECONDS = 120;
+const RPC_NONCE_CACHE_MAX = 10_000;
+
+/** Isolate-local bounded nonce cache for Service Binding RPC calls (zero D1 writes). */
+export const rpcNonceCache = new Map<string, number>();
+
+/** Isolate-local single-use nonce claim; evicts expired entries (<= nowSec) and caps size at 10,000. */
+export function claimLocalRpcNonce(nonce: string, nowSec: number): void {
+  const existing = rpcNonceCache.get(nonce);
+  if (existing !== undefined && existing > nowSec) {
+    throw new RpcAuthError(401, "rpc_unauthorized");
+  }
+  if (rpcNonceCache.size >= RPC_NONCE_CACHE_MAX) {
+    for (const [k, exp] of rpcNonceCache) {
+      if (exp <= nowSec) rpcNonceCache.delete(k);
+    }
+    while (rpcNonceCache.size >= RPC_NONCE_CACHE_MAX) {
+      const oldest = rpcNonceCache.keys().next().value;
+      if (oldest === undefined) break;
+      rpcNonceCache.delete(oldest);
+    }
+  }
+  rpcNonceCache.delete(nonce);
+  rpcNonceCache.set(nonce, nowSec + NONCE_TTL_SECONDS);
+}
 /** HKDF salt; versioned so a future derivation scheme rotates cleanly. */
 const ORG_KDF_SALT = "tubot-rpc-org-v1";
 
@@ -197,11 +225,16 @@ function assertTimestampSkew(caller: string, method: string, timestamp: unknown,
   }
 }
 
-/** Usable (>=32-char) keys for one caller: current plus _NEXT rotation fallback. */
+/** Usable (>=32-char) keys for one caller: current plus _NEXT rotation fallback.
+ * The agentcode caller additionally accepts its dedicated web-tester snapshot
+ * credential (AUTH_CALLER_KEY_AGENTCODE_SNAPSHOTS), which the web worker
+ * prefers for saved-agent lookups. Without it every web-tester RPC 401s
+ * (proven live: stage 06 SF_AUTH_MISCONFIGURED while gateway 07 passed). */
 export function callerSigningKeys(env: RpcSigningEnv, caller: RpcCallerId): string[] {
   const suffix = caller.toUpperCase() as "PROXY" | "SEARCHER" | "DATA360" | "CONVERSATION" | "AGENTCODE";
   const out: string[] = [];
-  const names = [`AUTH_CALLER_KEY_${suffix}`, `AUTH_CALLER_KEY_${suffix}_NEXT`] as const;
+  const names: (keyof RpcSigningEnv)[] = [`AUTH_CALLER_KEY_${suffix}`, `AUTH_CALLER_KEY_${suffix}_NEXT`];
+  if (suffix === "AGENTCODE") names.push("AUTH_CALLER_KEY_AGENTCODE_SNAPSHOTS");
   for (const name of names) {
     const value: unknown = env[name];
     if (typeof value === "string" && value.length >= MIN_KEY_LENGTH) out.push(value);
@@ -279,11 +312,20 @@ let lastNoncePurgeSec = Number.NEGATIVE_INFINITY;
 // possible, but the purge is an idempotent DELETE of expired rows (single-use
 // is enforced separately by INSERT OR IGNORE), making duplicates benign.
 
-/** Purges expired nonces at most once per interval; safe to call per claim. */
+/** Purges expired nonces at most once per interval; safe to call per claim.
+ * Best-effort by design: a purge that cannot run (quota exhaustion, backend
+ * hiccup) is retried on the next window instead of failing the request it
+ * rode in on (proven live 2026-11-28: quota errors here 500'd auth calls).
+ * Expired nonces only cost table space meanwhile. Failures are logged for
+ * tail visibility, never thrown. */
 export async function maybePurgeRpcNonces(db: D1Database, nowSec: number): Promise<void> {
   if (nowSec >= lastNoncePurgeSec && nowSec - lastNoncePurgeSec < NONCE_PURGE_INTERVAL_SECONDS) return;
   lastNoncePurgeSec = nowSec;
-  await db.prepare("DELETE FROM salesforce_self_oauth_internal_nonce WHERE expires_at <= ?").bind(nowSec).run();
+  try {
+    await db.prepare("DELETE FROM salesforce_self_oauth_internal_nonce WHERE expires_at <= ?").bind(nowSec).run();
+  } catch (err) {
+    console.warn(`nonce purge skipped: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200));
+  }
 }
 
 /** D1 single-use nonce claim; throws 401 when the nonce was already used. */
@@ -321,12 +363,12 @@ export async function verifySignedRpcCall(
     if (keys.length === 0) throw new RpcAuthError(503, "rpc_caller_key_unconfigured");
     if (typeof typed.org === "string") {
       const verified = await verifyPerOrgEnvelopeSignature(keys, method, businessArgs, typed, nowSec);
-      await claimRpcNonce(env.DB, typed.nonce, nowSec);
+      claimLocalRpcNonce(typed.nonce, nowSec);
       return verified.org;
     }
     if (env.AUTH_RPC_ALLOW_LEGACY !== "1") throw new RpcAuthError(401, "rpc_unauthorized");
     await verifyRpcEnvelopeSignature(keys, method, businessArgs, typed, nowSec);
-    await claimRpcNonce(env.DB, typed.nonce, nowSec);
+    claimLocalRpcNonce(typed.nonce, nowSec);
     return "";
   } catch (err) {
     if (env.AUTH_RPC_WARN_MODE === "1") {

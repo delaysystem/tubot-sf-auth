@@ -5,11 +5,10 @@
   "compatibility_date": "2026-09-21",
   "workers_dev": false,
   "preview_urls": false,
+  // NOTE: no retrieve64 binding: the helper worker was retired with the
+  // fb70 account move and no source remains. agent-script.ts treats the
+  // binding as optional (fallbacks apply). Re-add if it is ever recreated.
   "services": [
-    {
-      "binding": "RETRIEVE64",
-      "service": "retrieve64"
-    },
     {
       "binding": "PANEL_JWT_SIGNER",
       "service": "tubot-new-panel",
@@ -23,7 +22,7 @@
   "d1_databases": [{
     "binding": "DB",
     "database_name": "agent-dashboard-db-production",
-    "database_id": "0334422a-b534-4322-be11-9e195947b348",
+    "database_id": "9ffc87cf-dcd6-4e34-8537-49ca46fdbe96",
     "migrations_dir": "migrations",
     "migrations_table": "tubot_sf_auth_migrations"
   }],
@@ -42,10 +41,6 @@
       "preview_urls": false,
       "services": [
         {
-          "binding": "RETRIEVE64",
-          "service": "retrieve64"
-        },
-        {
           "binding": "PANEL_JWT_SIGNER",
           "service": "tubot-new-panel-staging",
           "entrypoint": "PanelJwtSigner"
@@ -58,7 +53,7 @@
       "d1_databases": [{
         "binding": "DB",
         "database_name": "agent-dashboard-db-staging",
-        "database_id": "8f100c42-cb9a-44aa-b995-391f942edf10",
+        "database_id": "572e8088-0bf1-415d-b907-a9fbc62b63ed",
         "migrations_dir": "migrations",
         "migrations_table": "tubot_sf_auth_migrations"
       }],
@@ -77,10 +72,6 @@
       "preview_urls": false,
       "services": [
         {
-          "binding": "RETRIEVE64",
-          "service": "retrieve64"
-        },
-        {
           "binding": "PANEL_JWT_SIGNER",
           "service": "tubot-new-panel",
           "entrypoint": "PanelJwtSigner"
@@ -93,7 +84,7 @@
       "d1_databases": [{
         "binding": "DB",
         "database_name": "agent-dashboard-db-production",
-        "database_id": "0334422a-b534-4322-be11-9e195947b348",
+        "database_id": "9ffc87cf-dcd6-4e34-8537-49ca46fdbe96",
         "migrations_dir": "migrations",
         "migrations_table": "tubot_sf_auth_migrations"
       }],

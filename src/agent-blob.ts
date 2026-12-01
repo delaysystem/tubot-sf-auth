@@ -82,7 +82,13 @@ export async function hydrateAgentFromData360(
   const doc = await client.getAgent(orgId, agentName);
   if (!doc) return null;
   const payload = await blobFilesToSnapshot(doc.agent || agentName, doc.sha, doc.files, doc.snapshotId ?? null);
-  await upsertBlobIndex(db, scope, agentName, doc.sha, doc.snapshotId ?? null, payload.files.length);
+  const existing = await db
+    .prepare(`SELECT blob_sha FROM sf_agent_blob_index WHERE team_id=? AND org_id=? AND agent_name=? LIMIT 1`)
+    .bind(teamId, orgId, agentName)
+    .first<{ blob_sha: string }>();
+  if (existing?.blob_sha !== doc.sha) {
+    await upsertBlobIndex(db, scope, agentName, doc.sha, doc.snapshotId ?? null, payload.files.length);
+  }
   return payload;
 }
 

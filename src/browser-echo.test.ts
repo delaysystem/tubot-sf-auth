@@ -135,3 +135,76 @@ describe("verifyBrowserTurn knownEntries pass-through", () => {
     expect(paths.filter((p) => p.includes("/entries?")).length).toBe(3);
   });
 });
+
+describe("verifyBrowserTurn self-bind multi-row", () => {
+  const { verifyBrowserTurn } = require("./browser-echo") as typeof import("./browser-echo");
+  const conv = crypto.randomUUID();
+  const msg = crypto.randomUUID();
+  const sessRow = (id: string, endUser: string, created: string, ref: string | null = null) => ({
+    Id: id, Status: "Waiting", MessagingEndUserId: endUser, CreatedDate: created,
+    Proxy_Echo_Visitor_Ref__c: ref,
+  });
+  const harness = (rows: any[]) => {
+    let patched = false;
+    const writes: string[] = [];
+    const read = async (path: string) => {
+      if (path.includes("/entries?")) {
+        return jsonRes({ conversationEntries: [{ identifier: msg, messageText: "hi", sender: { role: "EndUser" } }] });
+      }
+      if (path.includes(REF)) return jsonRes({ records: patched ? [rows[rows.length - 1]] : [] });
+      return jsonRes({ records: rows });
+    };
+    const write = async (path: string) => {
+      writes.push(path);
+      patched = true;
+      return { ok: true, json: async () => ({}) } as unknown as Response;
+    };
+    return { read, write, writes };
+  };
+  const turn = { reference: REF, conversationId: conv, messageId: msg, text: "hi" };
+
+  it("binds the newest live row when every row shares the end user (reconnect churn)", async () => {
+    const rows = [
+      sessRow("0Mw000000000001", "0PA000000000001", "2026-11-29T07:36:24.000+0000"),
+      sessRow("0Mw000000000002", "0PA000000000001", "2026-11-29T07:36:56.000+0000"),
+    ];
+    const { read, write, writes } = harness(rows);
+    const out = await verifyBrowserTurn(read, scope, config, turn, write);
+    expect(out.code).toBe("verified");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain("0Mw000000000002");
+  });
+
+  it("still refuses when live rows belong to different parties (handoff pairs)", async () => {
+    const rows = [
+      sessRow("0Mw000000000001", "0PA000000000001", "2026-11-29T07:36:24.000+0000"),
+      sessRow("0Mw000000000002", "0PA000000000002", "2026-11-29T07:36:56.000+0000"),
+    ];
+    const { read, write, writes } = harness(rows);
+    const out = await verifyBrowserTurn(read, scope, config, turn, write);
+    expect(out).toEqual({ ok: false, code: "binding_absent" });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("keeps single-row self-bind working", async () => {
+    const rows = [sessRow("0Mw000000000001", "0PA000000000001", "2026-11-29T07:36:24.000+0000")];
+    const patchedRows = () => rows;
+    let patched = false;
+    const writes: string[] = [];
+    const read = async (path: string) => {
+      if (path.includes("/entries?")) {
+        return jsonRes({ conversationEntries: [{ identifier: msg, messageText: "hi", sender: { role: "EndUser" } }] });
+      }
+      if (path.includes(REF)) return jsonRes({ records: patched ? patchedRows() : [] });
+      return jsonRes({ records: patchedRows() });
+    };
+    const write = async (path: string) => {
+      writes.push(path);
+      patched = true;
+      return { ok: true, json: async () => ({}) } as unknown as Response;
+    };
+    const out = await verifyBrowserTurn(read, scope, config, turn, write);
+    expect(out.code).toBe("verified");
+    expect(writes).toHaveLength(1);
+  });
+});

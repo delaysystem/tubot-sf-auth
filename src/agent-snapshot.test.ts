@@ -1,18 +1,24 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import worker, { type AuthEnv } from "./index";
 import {
+  __resetAgentSnapshotCacheForTests,
   advanceAgentSnapshot,
   agentSnapshotStatus,
   discoverAgents,
   downloadAgentSnapshot,
+  manifestStorage,
+  persistSnapshotFile,
   planAgentSnapshotPoll,
   readAgentSnapshotForScope,
+  readSnapshotFileBytes,
   reconcileExtractionJobs,
+  snapshotStorageFlag,
   startAgentSnapshot,
   SNAPSHOT_POLL_FRESH_MS,
   SNAPSHOT_SF_FAIL_COOLDOWN_MS,
 } from "./agent-snapshot";
+import { __resetB2AuthForTests } from "./snapshot-b2-store";
 import type { TenantScope } from "./request-security";
 
 // Poll-to-advance suite: a retrieving job must progress to a terminal,
@@ -29,6 +35,10 @@ const CONN = { instanceUrl: INSTANCE, accessToken: "test-access-token", integrat
 const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
+});
+
+beforeEach(() => {
+  __resetAgentSnapshotCacheForTests();
 });
 
 type JobRow = {
@@ -670,8 +680,36 @@ test("F8: scope reader decodes content with one chunk query and still enforces i
     team_id: scope.teamId, org_id: scope.orgId, channel_id: scope.channelId,
     job_id: id, path: "z-lie.xml", chunk_index: 0, content: lie.buffer as ArrayBuffer,
   });
+  // Fresh isolate: the tampered read must not be served from the first call's cache.
+  __resetAgentSnapshotCacheForTests();
   await expect(readAgentSnapshotForScope(db, { teamId: scope.teamId, orgId: scope.orgId }, "Chunky"))
     .rejects.toThrow("agent_snapshot_integrity_failed");
+});
+
+test("scope reader caches the immutable per-job payload (one chunk query across turns)", async () => {
+  const db = createSnapshotDb();
+  const scope: TenantScope = { teamId: "team-cache", orgId: ORG, channelId: "chan-cache" };
+  const { id, now, payloads, fileList } = seedMultiChunkJob();
+  const files = await fileList();
+  db.seedJob({
+    id, team_id: scope.teamId, org_id: scope.orgId, channel_id: scope.channelId,
+    agent_name: "Cached", status: "complete", state_json: JSON.stringify({ rounds: 1 }),
+    manifest_json: JSON.stringify({ agentName: "Cached" }),
+    created_at: now - 1000, updated_at: now - 1000, lease_until: 0,
+  });
+  for (const file of files) {
+    db.seedFile({ team_id: scope.teamId, org_id: scope.orgId, channel_id: scope.channelId, job_id: id, ...file });
+    const bytes = payloads[file.path];
+    db.seedChunk({
+      team_id: scope.teamId, org_id: scope.orgId, channel_id: scope.channelId,
+      job_id: id, path: file.path, chunk_index: 0, content: bytes.slice(0).buffer as ArrayBuffer,
+    });
+  }
+  const first = await readAgentSnapshotForScope(db, { teamId: scope.teamId, orgId: scope.orgId }, "Cached");
+  expect(db.chunkSelects).toBe(1);
+  const second = await readAgentSnapshotForScope(db, { teamId: scope.teamId, orgId: scope.orgId }, "Cached");
+  expect(second).toEqual(first);
+  expect(db.chunkSelects).toBe(1);
 });
 
 // F11: backoff hint, status-only plan, resumable-failure cooldown, convergence.
@@ -828,6 +866,49 @@ test("discoverAgents skips describe-advertised but list-rejected types", async (
   expect(inv.agents.some((a) => a.name === "Coral_Cloud_Agent")).toBe(true);
 });
 
+// Inventory cache: repeat discovery within TTL costs one SOAP round-trip,
+// not one per call (staging 503s at random when every call re-parses full
+// describe+list XML). Failures are never cached; a swapped transport or a
+// different user starts cold.
+test("discoverAgents caches per backend+user, never failures", async () => {
+  let fetches = 0;
+  globalThis.fetch = (async (input: unknown, init?: { body?: unknown }) => {
+    fetches++;
+    const url = new URL(String(input));
+    if (url.pathname === "/services/data/") return Response.json([{ version: "68.0" }]);
+    const body = String(init?.body ?? "");
+    if (body.includes("<m:describeMetadata>")) return xmlResponse(DESCRIBE_XML);
+    if (body.includes("<m:listMetadata>")) return xmlResponse(LIST_XML);
+    throw new Error(`unexpected fetch ${url.pathname}`);
+  }) as typeof fetch;
+  const first = await discoverAgents(CONN);
+  const second = await discoverAgents(CONN);
+  expect(second).toBe(first);
+  expect(fetches).toBe(3);
+  // A different user (token) misses the cache and discovers fresh.
+  await discoverAgents({ ...CONN, accessToken: "another-user-token" });
+  expect(fetches).toBe(6);
+});
+
+test("discoverAgents retries after failure (failures never cached)", async () => {
+  let fetches = 0;
+  let fail = true;
+  globalThis.fetch = (async (input: unknown, init?: { body?: unknown }) => {
+    fetches++;
+    if (fail) return new Response("bad gateway", { status: 502 });
+    const url = new URL(String(input));
+    if (url.pathname === "/services/data/") return Response.json([{ version: "68.0" }]);
+    if (String(init?.body ?? "").includes("<m:listMetadata>")) return xmlResponse(LIST_XML);
+    return xmlResponse(DESCRIBE_XML);
+  }) as typeof fetch;
+  await expect(discoverAgents(CONN)).rejects.toThrow();
+  const fetchesAfterFail = fetches;
+  fail = false;
+  const inv = await discoverAgents(CONN);
+  expect(inv.members.length).toBeGreaterThan(0);
+  expect(fetches).toBeGreaterThan(fetchesAfterFail);
+});
+
 test("reconcileExtractionJobs drops retrieving jobs owned by a previous user, keeps the rest", async () => {
   const db = createSnapshotDb();
   const scope: TenantScope = { teamId: "team-recon", orgId: ORG, channelId: "chan-recon" };
@@ -848,4 +929,156 @@ test("reconcileExtractionJobs drops retrieving jobs owned by a previous user, ke
   // Same-user reconnect reconciles nothing.
   expect(await reconcileExtractionJobs(db as unknown as D1Database, scope, USER)).toBe(0);
   expect(db.jobs.has(`${scope.teamId}\0${ORG}\0${scope.channelId}\0job-mine`)).toBe(true);
+});
+
+// B2 snapshot blob store: files go to Backblaze during extraction (no D1
+// chunk rows for new jobs), reads prefer B2 with legacy D1 fallback, and
+// every failure mode degrades to D1 loudly rather than losing bytes.
+const B2_ENV = {
+  BACKBLAZE_SNAPSHOTS_KEY_ID: "test-b2-key",
+  BACKBLAZE_SNAPSHOTS_APP_KEY: "test-b2-secret",
+  BACKBLAZE_SNAPSHOTS_BUCKET: "test-bucket",
+  BACKBLAZE_SNAPSHOTS_BUCKET_ID: "test-bucket-id",
+};
+
+// Chains B2 routes in front of the current global fetch (Salesforce mocks
+// keep working underneath). Objects live in a Map; set `failPut` to make
+// uploads throw mid-job.
+function mockB2Storage(opts: { failPut?: boolean } = {}) {
+  const objects = new Map<string, Uint8Array>();
+  const calls = { authorize: 0, puts: 0, gets: 0 };
+  const prev = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: any) => {
+    const url = String(input);
+    if (url.endsWith("/b2api/v2/b2_authorize_account")) {
+      calls.authorize++;
+      return Response.json({ apiUrl: "https://api.test", authorizationToken: "auth-tok", downloadUrl: "https://dl.test" });
+    }
+    if (url.endsWith("/b2api/v2/b2_list_buckets")) {
+      return Response.json({ buckets: [{ bucketName: "test-bucket", bucketId: "bucket-id-1" }] });
+    }
+    if (url.endsWith("/b2api/v2/b2_get_upload_url")) {
+      return Response.json({ uploadUrl: "https://up.test/upload", authorizationToken: "up-tok" });
+    }
+    if (url === "https://up.test/upload") {
+      if (opts.failPut) throw new Error("B2 outage");
+      calls.puts++;
+      const name = decodeURIComponent(new Headers(init?.headers).get("X-Bz-File-Name") ?? "");
+      const body = init?.body as Uint8Array;
+      objects.set(name, body instanceof Uint8Array ? body : new TextEncoder().encode(String(body ?? "")));
+      return Response.json({ fileName: name });
+    }
+    if (url.startsWith("https://dl.test/file/")) {
+      calls.gets++;
+      const name = decodeURIComponent(url.slice("https://dl.test/file/test-bucket/".length));
+      const bytes = objects.get(name);
+      if (!bytes) return new Response("missing", { status: 404 });
+      return new Response(bytes as BodyInit);
+    }
+    return (prev as any)(input, init);
+  }) as typeof fetch;
+  return { objects, calls };
+}
+
+async function sha256hex(bytes: Uint8Array): Promise<string> {
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+test("persistSnapshotFile writes B2 + manifest row, zero D1 chunks", async () => {
+  __resetB2AuthForTests();
+  mockB2Storage();
+  const db = createSnapshotDb() as unknown as D1Database & { chunkInserts: number; fileInserts: number };
+  const scope: TenantScope = { teamId: "team-b2", orgId: ORG, channelId: "chan-b2" };
+  const tracker = {};
+  const bytes = new TextEncoder().encode("b2-content");
+  await persistSnapshotFile(B2_ENV, db, scope, "job-b2-1", "bots/A.bot", bytes, tracker);
+  expect((tracker as any).fileStorage).toBe("b2");
+  expect(db.fileInserts).toBe(1);
+  expect(db.chunkInserts).toBe(0);
+  expect(snapshotStorageFlag(tracker)).toBe("b2");
+});
+
+test("persistSnapshotFile falls back to D1 chunks when B2 is down", async () => {
+  __resetB2AuthForTests();
+  mockB2Storage({ failPut: true });
+  const db = createSnapshotDb() as unknown as D1Database & { chunkInserts: number; fileInserts: number };
+  const scope: TenantScope = { teamId: "team-b2", orgId: ORG, channelId: "chan-b2" };
+  const tracker = {};
+  await persistSnapshotFile(B2_ENV, db, scope, "job-b2-2", "bots/A.bot", new TextEncoder().encode("x"), tracker);
+  expect(db.chunkInserts).toBeGreaterThan(0);
+  expect(snapshotStorageFlag(tracker)).toBe("d1");
+});
+
+test("persistSnapshotFile stays pure D1 without B2 env", async () => {
+  const db = createSnapshotDb() as unknown as D1Database & { chunkInserts: number };
+  const scope: TenantScope = { teamId: "team-b2", orgId: ORG, channelId: "chan-b2" };
+  const tracker = {};
+  let fetched = false;
+  globalThis.fetch = (async () => {
+    fetched = true;
+    throw new Error("must not fetch without B2 env");
+  }) as typeof fetch;
+  await persistSnapshotFile(undefined, db, scope, "job-b2-3", "bots/A.bot", new TextEncoder().encode("x"), tracker);
+  expect(fetched).toBe(false);
+  expect(db.chunkInserts).toBeGreaterThan(0);
+  expect(snapshotStorageFlag(tracker)).toBe("d1");
+});
+
+test("manifestStorage defaults legacy/absent to d1", () => {
+  expect(manifestStorage(null)).toBe("d1");
+  expect(manifestStorage("not-json")).toBe("d1");
+  expect(manifestStorage(JSON.stringify({ schemaVersion: 1 }))).toBe("d1");
+  expect(manifestStorage(JSON.stringify({ storage: "b2" }))).toBe("b2");
+  expect(manifestStorage(JSON.stringify({ storage: "mixed" }))).toBe("mixed");
+  expect(manifestStorage(JSON.stringify({ storage: "bogus" }))).toBe("d1");
+});
+
+test("readSnapshotFileBytes routes b2/mixed/d1 and verifies integrity", async () => {
+  __resetB2AuthForTests();
+  const store = mockB2Storage();
+  const scope = { teamId: "team-b2", orgId: ORG, channelId: "chan-b2" };
+  const bytes = new TextEncoder().encode("payload-bytes");
+  const file = { path: "bots/A.bot", sha256: await sha256hex(bytes), byte_size: bytes.length };
+  store.objects.set(`snapshots/team-b2/${ORG}/chan-b2/job-r1/bots/A.bot`, bytes);
+  const d1Bytes = async () => {
+    throw new Error("D1 must not be touched on a clean B2 read");
+  };
+  const got = await readSnapshotFileBytes(B2_ENV, scope, "job-r1", file, "b2", d1Bytes);
+  expect(new TextDecoder().decode(got)).toBe("payload-bytes");
+  // Mixed falls back to D1 on B2 404.
+  const mixed = await readSnapshotFileBytes(B2_ENV, scope, "job-r1", { ...file, path: "bots/Missing.bot" }, "mixed", async () => bytes);
+  expect(new TextDecoder().decode(mixed)).toBe("payload-bytes");
+  // Pure B2 404 is corruption, never masked.
+  await expect(
+    readSnapshotFileBytes(B2_ENV, scope, "job-r1", { ...file, path: "bots/Missing.bot" }, "b2", async () => bytes),
+  ).rejects.toThrow("agent_snapshot_integrity_failed");
+  // Unconfigured env reads D1 only.
+  const legacy = await readSnapshotFileBytes(undefined, scope, "job-r1", file, "b2", async () => bytes);
+  expect(new TextDecoder().decode(legacy)).toBe("payload-bytes");
+});
+
+test("start→advance→download round-trips through B2 with zero D1 chunks", async () => {
+  __resetB2AuthForTests();
+  const db = createSnapshotDb();
+  const scope: TenantScope = { teamId: "team-snap-b2", orgId: ORG, channelId: "chan-snap-b2" };
+  mockSalesforce({ checkRetrieve: ["pending", "done"] }, ORG, USER);
+  mockB2Storage();
+  const started = await startAgentSnapshot(db, scope, CONN, "TestAgent", "Bot");
+  const stillGoing = await advanceAgentSnapshot(db, scope, CONN, started.jobId, B2_ENV);
+  expect(stillGoing.status).toBe("retrieving");
+  const done = await advanceAgentSnapshot(db, scope, CONN, started.jobId, B2_ENV);
+  expect(done.status).toBe("complete");
+  expect((done.manifest as any).storage).toBe("b2");
+  expect(db.chunkInserts).toBe(0);
+  expect(db.fileInserts).toBe(2);
+  const download = await downloadAgentSnapshot(db, scope, started.jobId, B2_ENV);
+  expect(download.status).toBe(200);
+  const archive = unzipSync(new Uint8Array(await download.arrayBuffer()));
+  expect(Object.keys(archive).sort()).toEqual([
+    "aiAuthoringBundles/TestAgent_v1.bin",
+    "bots/TestAgent.bot",
+    "manifest.json",
+  ]);
 });

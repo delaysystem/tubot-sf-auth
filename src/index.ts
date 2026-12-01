@@ -121,6 +121,11 @@ export interface AuthEnv {
   };
   /** Local/test fallback only; production signing uses PANEL_JWT_SIGNER. */
   TUBOT_JWT_PRIVATE_KEY?: string;
+  /** Backblaze B2 snapshot blob store (all four or B2 stays disabled). */
+  BACKBLAZE_SNAPSHOTS_KEY_ID?: string;
+  BACKBLAZE_SNAPSHOTS_APP_KEY?: string;
+  BACKBLAZE_SNAPSHOTS_BUCKET?: string;
+  BACKBLAZE_SNAPSHOTS_BUCKET_ID?: string;
   /** Per-caller RPC envelope keys (>=32 chars); *_NEXT is the rotation-overlap fallback. */
   AUTH_CALLER_KEY_PROXY?: string;
   AUTH_CALLER_KEY_SEARCHER?: string;
@@ -1499,6 +1504,10 @@ async function sfRequest(
   for (let attempt = 0; attempt < 2; attempt++) {
     const auth = await token(env, row);
     let response: Response;
+    // Default 60s bound when the caller passes no signal: a wedged
+    // Salesforce socket must surface as the 504 below, never hang the
+    // worker (proven live: an unbounded transcript read wedged 5h).
+    const bound = signal ?? AbortSignal.timeout(60_000);
     try {
       response = await fetch(auth.instanceUrl + path, {
         method,
@@ -1509,10 +1518,10 @@ async function sfRequest(
           ...(extraHeaders ?? {}),
         },
         ...(body === undefined ? {} : { body }),
-        ...(signal ? { signal } : {}),
+        signal: bound,
       });
     } catch (fetchError) {
-      if (signal?.aborted) return Response.json([{ errorCode: "SALESFORCE_TIMEOUT",
+      if (bound.aborted) return Response.json([{ errorCode: "SALESFORCE_TIMEOUT",
         message: "Salesforce did not complete this action check within 60 seconds. Its execution outcome is unknown; it was not automatically replayed." }], { status: 504 });
       console.error(JSON.stringify({ requestId, error: "salesforce_fetch_thrown", method,
         route: path.split("?")[0].slice(0, 160),
@@ -2408,7 +2417,7 @@ async function handle(request: Request, env: AuthEnv, requestId: string, ctx?: a
       await reconcileExtractionJobs(env.DB, scope, body.metadataUserId);
       return json({ connected: true, metadataUserId: body.metadataUserId }, requestId);
     }
-    if (path === "/internal/agents/download") return downloadAgentSnapshot(env.DB, scope, body.jobId as string);
+    if (path === "/internal/agents/download") return downloadAgentSnapshot(env.DB, scope, body.jobId as string, env);
     const metadataUser = await env.DB.prepare("SELECT integration_user_id,integration_username,verified_at FROM sf_agent_metadata_user WHERE team_id=? AND org_id=? AND channel_id=?")
       .bind(scope.teamId, scope.orgId, scope.channelId).first<{ integration_user_id: string; integration_username: string; verified_at: number }>();
     if (metadataUser) row = { ...row, ...metadataUser, agent_registration_version: metadataUser.verified_at };
@@ -2424,14 +2433,14 @@ async function handle(request: Request, env: AuthEnv, requestId: string, ctx?: a
       }
       const auth = await token(env, row);
       const conn = { instanceUrl: auth.instanceUrl, accessToken: auth.accessToken, integrationUserId: row.integration_user_id };
-      if (path === "/internal/agents/status") return json(await advanceAgentSnapshot(env.DB, scope, conn, body.jobId as string), requestId);
+      if (path === "/internal/agents/status") return json(await advanceAgentSnapshot(env.DB, scope, conn, body.jobId as string, env), requestId);
       if (path === "/internal/agents/verify") {
         const result = await verifyAgentAccess(env.DB, scope, conn);
         return json(result, requestId, result.ready ? 200 : 202);
       }
       if (path === "/internal/agents/list") return json(await discoverAgents(conn), requestId);
       if (path === "/internal/agents/extract") return json(await startAgentSnapshot(env.DB, scope, conn, body.agentName as string, body.agentType as string | undefined), requestId, 202);
-      if (path === "/internal/agents/advance") return json(await advanceAgentSnapshot(env.DB, scope, conn, body.jobId as string), requestId);
+      if (path === "/internal/agents/advance") return json(await advanceAgentSnapshot(env.DB, scope, conn, body.jobId as string, env), requestId);
       throw new SecurityError(404, "not_found");
     };
     try { return await execute(); } catch (cause) {
@@ -2788,6 +2797,7 @@ export class MessagingProxyBroker extends BaseWorkerEntrypoint {
       throw authFailure(502, "proxy_echo_rejected", "Salesforce did not confirm the notification request.", true);
     }
     if (tracked) await completeEchoSubmit(env.DB, turn.requestKey, claim.claimant, output[action.outputMapping.requestId]);
+    console.log(JSON.stringify({event:'echo_submit_result',conv:String(turn.conversationId).slice(0,8),requestId:String(output[action.outputMapping.requestId]).slice(0,15),identifiers:Array.isArray((output as any)?.messageIdentifiers)?(output as any).messageIdentifiers.length:-1,definition:String(used).slice(0,60),textLen:turn.text.length}));
     return {requestId:output[action.outputMapping.requestId]};
   }
   async confirmInbound(scope:TenantScope, conversationId:string, messageId:string,text?:string, signed?: SignedRpcEnvelope): Promise<boolean> {
@@ -2885,7 +2895,7 @@ export class TubotSfAuthEntrypoint extends BaseWorkerEntrypoint {
     await verifySignedRpcCall(this.env as AuthEnv, "getAgentSnapshot", [scope, agentName], signed);
     const env = this.env as AuthEnv;
     try {
-      return await readAgentSnapshotForScope(env.DB, scope, agentName);
+      return await readAgentSnapshotForScope(env.DB, scope, agentName, env);
     } catch (cause) {
       // D1 miss: read through the data360 blob cache (ownership-checked, integrity-verified).
       if (cause instanceof SecurityError && cause.code === "agent_snapshot_not_found") {

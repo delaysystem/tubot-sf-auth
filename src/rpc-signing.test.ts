@@ -5,6 +5,7 @@ import {
   callerSigningKeys,
   claimRpcNonce,
   deriveOrgKey,
+  maybePurgeRpcNonces,
   rpcArgsDigest,
   stableJson,
   verifyPerOrgEnvelopeSignature,
@@ -134,12 +135,12 @@ test("openssl known-answer vector verifies (independent oracle)", async () => {
     401, "rpc_unauthorized");
 });
 
-test("valid per-org envelope verifies end-to-end, returns the org, and claims the nonce", async () => {
+test("valid per-org envelope verifies end-to-end, returns the org, and claims the nonce locally without D1", async () => {
   const env = testEnv();
   const envelope = await testSignOrg("searcher", SEARCHER_KEY, ORG_A, "listConnectedOrgs", [], nowSec(), freshNonce());
   const org = await verifySignedRpcCall(env, "listConnectedOrgs", [], envelope);
   expect(org).toBe(ORG_A);
-  expect((env.DB as unknown as ReturnType<typeof fakeDb>).nonces.size).toBe(1);
+  expect((env.DB as unknown as ReturnType<typeof fakeDb>).nonces.size).toBe(0);
 });
 
 test("tampered caller/org/method/args/timestamp/nonce/signature are rejected", async () => {
@@ -242,6 +243,17 @@ test("conversation caller resolves its own key and verifies end to end", async (
     ["0Mjxx0000000001AAA", scopeA], nowSec(), freshNonce());
   await expectRpcError(verifySignedRpcCall(env, "getTokenForChannel",
     ["0Mjxx0000000001AAA", scopeA], forged), 401, "rpc_unauthorized");
+});
+
+test("agentcode caller accepts the dedicated web-tester snapshot credential", async () => {
+  const SNAPSHOT_KEY = "s".repeat(48);
+  const env = testEnv({ AUTH_CALLER_KEY_AGENTCODE: AGENTCODE_KEY, AUTH_CALLER_KEY_AGENTCODE_SNAPSHOTS: SNAPSHOT_KEY });
+  expect(callerSigningKeys(env, "agentcode")).toEqual([AGENTCODE_KEY, SNAPSHOT_KEY]);
+  const scope = { teamId: "team-agentcode", orgId: ORG_A };
+  const envelope = await testSignOrg("agentcode", SNAPSHOT_KEY, ORG_A, "listAgentSnapshots", [scope], nowSec(), freshNonce());
+  await verifySignedRpcCall(env, "listAgentSnapshots", [scope], envelope);
+  // The snapshot credential is agentcode-only: proxy must not accept it.
+  expect(callerSigningKeys(env, "proxy")).toEqual([]);
 });
 
 test("agentcode caller resolves its own key and verifies end to end", async () => {
@@ -444,4 +456,20 @@ test("cross-org matrix: sibling org key material never verifies", async () => {
   const scopeB = { ...scopeA, orgId: ORG_B };
   const foreign = await testSignOrg("searcher", PROXY_KEY, ORG_B, "authorize", [scopeB], nowSec(), freshNonce());
   await expectRpcError(verifySignedRpcCall(testEnv(), "authorize", [scopeB], foreign), 401, "rpc_unauthorized");
+});
+
+test("maybePurgeRpcNonces never fails the caller (quota-safe hygiene)", async () => {
+  // Observed live 2026-11-28: D1 quota errors from the purge DELETE 500'd
+  // auth calls. The purge must resolve (logging loudly) so the request it
+  // rode in on proceeds; the next window retries.
+  const failingDb = {
+    prepare(_sql: string) {
+      return {
+        bind(..._params: unknown[]) {
+          return { run: async () => { throw new Error("D1_ERROR: quota exceeded"); } };
+        },
+      };
+    },
+  };
+  await expect(maybePurgeRpcNonces(failingDb as unknown as D1Database, Math.floor(Date.now() / 1000))).resolves.toBeUndefined();
 });

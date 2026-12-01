@@ -4,6 +4,7 @@ import { requireScope, readBodyBounded, SecurityError, type TenantScope } from "
 import { soapRequest as soap, beginRetrieve, pollRetrieve, throwRetrieveFailure, isUnknownRetrieveId, MAX_RETRIEVE_REBEGINS } from "./soap-retrieve";
 import { backoffDelayMs } from "./retry-backoff";
 import type { SalesforceConnection } from "./agent-script";
+import { b2GetSnapshotFile, b2ObjectKey, b2PutSnapshotFile, b2SnapshotsConfigured, type B2SnapshotsEnv } from "./snapshot-b2-store";
 
 // Metadata only. Flow/Apex references are recorded, never retrieved.
 const TYPES = ["Bot", "AiAuthoringBundle", "GenAiPlannerBundle", "GenAiPlugin", "GenAiFunction", "GenAiPromptTemplate", "GenAiPlanner", "AiAgent", "AiAgentDefinition", "AiAgentDefinitionVersion", "BotTemplate", "GenAiPluginInstructionDef", "GenAiPluginInstruction", "GenAiFunctionDefinition"];
@@ -13,7 +14,7 @@ const MAX_BYTES = 24_000_000;
 const parser = new XMLParser({ removeNSPrefix: true, ignoreAttributes: false, parseTagValue: false, processEntities: true });
 type Member = { type: string; fullName: string; apiVersion?: string };
 type Inventory = { apiVersion: string; legacyApiVersion?: string; typesByVersion: Record<string, string[]>; supportedTypes: string[]; members: Member[]; warnings: string[] };
-type State = { executionUserId: string; inventory: Inventory; requested: Member[]; pending: Member[]; queued: Member[]; retrieveId: string | null; edges: Array<{ from: string; to: string }>; warnings: string[]; excluded: string[]; excludedStandard: string[]; versions: string[]; rounds: number; lastSfFailureAt?: number; rebegins?: number };
+type State = { executionUserId: string; inventory: Inventory; requested: Member[]; pending: Member[]; queued: Member[]; retrieveId: string | null; edges: Array<{ from: string; to: string }>; warnings: string[]; excluded: string[]; excludedStandard: string[]; versions: string[]; rounds: number; lastSfFailureAt?: number; rebegins?: number; fileStorage?: "b2" | "d1"; b2Files?: number; b2Fallback?: boolean };
 // F11: fixed-2s polling burned a full advance (~7r+6w+F reads) every round,
 // even during outages. After N retrieving rounds the hint backs off
 // exponentially; status polls go status-only while another poll holds the
@@ -36,7 +37,58 @@ function parseXml(text: string): any {
   return parser.parse(text);
 }
 
-export async function discoverAgents(conn: SalesforceConnection): Promise<Inventory & { agents: Array<{ name: string; type: string; versions: string[] }> }> {
+// Agent inventory cache: discoverAgentsLive re-runs full SOAP describe+list
+// discovery per call (multiple large XML validate+parse passes), which
+// marginally exceeds worker CPU on big orgs and 503s at random (proven
+// 2026-11-28: /internal/agents/list alternated 200/503 seconds apart on
+// staging). One entry per backend+user with a short TTL cuts repeat
+// discovery to a Map lookup; failures are never cached. In-flight calls
+// share one discovery so a cold burst never stampedes. Partitioned by
+// fetch transport like the session-state describe cache: a swapped
+// transport (unit-test stubs) starts cold instead of risking another
+// backend's inventory.
+// TTL origin: r3 call cadence (list hits seconds-to-minutes apart) with
+// run-stable inventory (same 8 agents across the leg; 05-clone creates
+// deployments, never agent definitions); precedent is DESCRIBE_TTL_MS
+// (5 min) for the same backend's metadata — 60 s is the conservative
+// middle that covers burst retries yet re-discovers across stage gaps.
+const DISCOVER_TTL_MS = 60_000;
+const DISCOVER_CACHE_MAX = 50;
+type DiscoverData = Inventory & { agents: Array<{ name: string; type: string; versions: string[] }> };
+const noDiscoverTransport = {};
+function discoverTransport(): object {
+  try { const f = (globalThis as any)?.fetch; return typeof f === "function" ? f : noDiscoverTransport; } catch { return noDiscoverTransport; }
+}
+const discoverCache = new WeakMap<object, Map<string, { data: DiscoverData; expires: number }>>();
+const discoverInflight = new WeakMap<object, Map<string, Promise<DiscoverData>>>();
+function discoverPartition<T>(store: WeakMap<object, Map<string, T>>, transport: object): Map<string, T> {
+  let m = store.get(transport);
+  if (!m) { m = new Map(); store.set(transport, m); }
+  return m;
+}
+
+export async function discoverAgents(conn: SalesforceConnection): Promise<DiscoverData> {
+  const transport = discoverTransport();
+  const cache = discoverPartition(discoverCache, transport);
+  const key = `${conn.instanceUrl}\n${await sha256(new TextEncoder().encode(conn.accessToken))}`;
+  const hit = cache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.data;
+  const flying = discoverPartition(discoverInflight, transport);
+  const inflight = flying.get(key);
+  if (inflight) return inflight;
+  const pending = discoverAgentsLive(conn);
+  flying.set(key, pending);
+  try {
+    const data = await pending;
+    if (cache.size >= DISCOVER_CACHE_MAX) { const oldest = cache.keys().next().value; if (oldest !== undefined) cache.delete(oldest); }
+    cache.set(key, { data, expires: Date.now() + DISCOVER_TTL_MS });
+    return data;
+  } finally {
+    if (flying.get(key) === pending) flying.delete(key);
+  }
+}
+
+async function discoverAgentsLive(conn: SalesforceConnection): Promise<DiscoverData> {
   const response = await fetch(`${conn.instanceUrl}/services/data/`, { headers: { Authorization: `Bearer ${conn.accessToken}` }, signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new SecurityError(response.status === 401 ? 401 : 502, "salesforce_versions_failed");
   const versions = JSON.parse(new TextDecoder().decode(await readBodyBounded(response, 100_000))) as Array<{ version: string }>;
@@ -189,16 +241,103 @@ function validatePath(path: string): string {
   if (!normalized || normalized.includes("\\") || normalized.split("/").some(p => p === ".." || p === ".") || normalized.startsWith("/") || /[\u0000-\u001f]/.test(normalized)) throw new SecurityError(502, "invalid_metadata_file_path");
   return normalized;
 }
-async function saveFile(db: D1Database, scope: TenantScope, jobId: string, path: string, bytes: Uint8Array): Promise<void> {
-  const digest = await sha256(bytes);
+async function saveFileRow(db: D1Database, scope: TenantScope, jobId: string, path: string, digest: string, byteLength: number): Promise<"written" | "duplicate"> {
   const existing = await db.prepare("SELECT sha256 FROM sf_agent_snapshot_file WHERE team_id=? AND org_id=? AND channel_id=? AND job_id=? AND path=?").bind(...scopeArgs(scope), jobId, path).first<{ sha256: string }>();
-  if (existing?.sha256 === digest) return;
+  if (existing?.sha256 === digest) return "duplicate";
   if (existing) throw new SecurityError(409, "agent_changed_during_extraction");
-  const statements = [db.prepare("INSERT INTO sf_agent_snapshot_file(team_id,org_id,channel_id,job_id,path,sha256,byte_size) VALUES(?,?,?,?,?,?,?)").bind(...scopeArgs(scope), jobId, path, digest, bytes.length)];
+  await db.prepare("INSERT INTO sf_agent_snapshot_file(team_id,org_id,channel_id,job_id,path,sha256,byte_size) VALUES(?,?,?,?,?,?,?)").bind(...scopeArgs(scope), jobId, path, digest, byteLength).run();
+  return "written";
+}
+
+async function saveFileChunks(db: D1Database, scope: TenantScope, jobId: string, path: string, bytes: Uint8Array): Promise<void> {
+  const statements = [];
   for (let offset = 0, chunk = 0; offset < bytes.length || (offset === 0 && bytes.length === 0); offset += 48_000, chunk++) {
     statements.push(db.prepare("INSERT INTO sf_agent_snapshot_chunk(team_id,org_id,channel_id,job_id,path,chunk_index,content) VALUES(?,?,?,?,?,?,?)").bind(...scopeArgs(scope), jobId, path, chunk, bytes.slice(offset, offset + 48_000).buffer));
   }
   await db.batch(statements);
+}
+
+async function saveFileToD1(db: D1Database, scope: TenantScope, jobId: string, path: string, bytes: Uint8Array): Promise<void> {
+  const digest = await sha256(bytes);
+  const row = await saveFileRow(db, scope, jobId, path, digest, bytes.length);
+  if (row === "duplicate") return;
+  await saveFileChunks(db, scope, jobId, path, bytes);
+}
+
+export type JobStorage = "b2" | "d1" | "mixed";
+
+// Minimal tracker surface persistSnapshotFile mutates (State satisfies it;
+// tests pass a bare object). fileStorage sticks per job once decided;
+// b2Fallback marks a mid-job B2 outage that degraded the rest to D1.
+export interface SnapshotStorageTracker {
+  fileStorage?: "b2" | "d1";
+  b2Files?: number;
+  b2Fallback?: boolean;
+}
+
+// Persists one extracted file's bytes: B2 first when configured, D1 chunks
+// as the loud fallback. B2 PUT precedes the file-manifest row so a crash
+// between them can only orphan (lifecycle-swept), never lose, bytes; a
+// duplicate re-PUTs (same key+bytes, rare) rather than assuming the bytes
+// made it. Empty files skip the PUT (B2 rejects empty bodies); readers
+// short-circuit byte_size 0 without fetching.
+export async function persistSnapshotFile(
+  env: B2SnapshotsEnv | undefined,
+  db: D1Database,
+  scope: TenantScope,
+  jobId: string,
+  path: string,
+  bytes: Uint8Array,
+  tracker: SnapshotStorageTracker,
+): Promise<void> {
+  const digest = await sha256(bytes);
+  const useB2 = !!env && b2SnapshotsConfigured(env) && tracker.fileStorage !== "d1";
+  if (!useB2) {
+    if (!tracker.fileStorage) tracker.fileStorage = "d1";
+    await saveFileToD1(db, scope, jobId, path, bytes);
+    return;
+  }
+  try {
+    if (bytes.length > 0) {
+      await b2PutSnapshotFile(env!, b2ObjectKey(scope.teamId, scope.orgId, scope.channelId, jobId, path), bytes);
+    }
+    const row = await saveFileRow(db, scope, jobId, path, digest, bytes.length);
+    if (row === "duplicate" && bytes.length > 0) {
+      // Re-retrieved file: re-PUT so the bytes certainly exist (idempotent
+      // same-key write; duplicates are rare by construction).
+      await b2PutSnapshotFile(env!, b2ObjectKey(scope.teamId, scope.orgId, scope.channelId, jobId, path), bytes);
+    }
+    tracker.fileStorage = "b2";
+    // Counts every B2 attempt including duplicate re-PUTs (not just fresh
+    // writes): after a crash between PUT and state persist, resume must
+    // still resolve "b2", never strand bytes under a "d1" flag.
+    tracker.b2Files = (tracker.b2Files ?? 0) + 1;
+  } catch (err) {
+    console.warn(`snapshot B2 write failed, D1 fallback for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200));
+    tracker.fileStorage = "d1";
+    tracker.b2Fallback = true;
+    await saveFileToD1(db, scope, jobId, path, bytes);
+  }
+}
+
+// Pure: job-level byte location from tracker state. b2Fallback with zero B2
+// files (outage on the first file) still resolves "d1" — no reader ever
+// chases B2 objects that were never written.
+export function snapshotStorageFlag(tracker: SnapshotStorageTracker): JobStorage {
+  if (!tracker.b2Files) return "d1";
+  return tracker.b2Fallback ? "mixed" : "b2";
+}
+
+// Pure: reader routing from a stored manifest. Absent/unparseable/unknown
+// resolves "d1": every pre-B2 job reads exactly the legacy path.
+export function manifestStorage(manifestJson: string | null): JobStorage {
+  try {
+    const storage = manifestJson ? (JSON.parse(manifestJson) as { storage?: unknown }).storage : null;
+    if (storage === "b2" || storage === "d1" || storage === "mixed") return storage;
+    return "d1";
+  } catch {
+    return "d1";
+  }
 }
 async function filesForJob(db: D1Database, scope: TenantScope, id: string) {
   return (await db.prepare("SELECT path,sha256,byte_size FROM sf_agent_snapshot_file WHERE team_id=? AND org_id=? AND channel_id=? AND job_id=? ORDER BY path").bind(...scopeArgs(scope), id).all<{ path: string; sha256: string; byte_size: number }>()).results;
@@ -223,6 +362,27 @@ async function reassembleFile(chunks: Map<string, Uint8Array[]>, file: { path: s
   for (const part of chunks.get(file.path) ?? []) { bytes.set(part, offset); offset += part.length; }
   if (offset !== file.byte_size || await sha256(bytes) !== file.sha256) throw new SecurityError(500, "agent_snapshot_integrity_failed");
   return bytes;
+}
+
+// Reads one file's bytes honoring the job's storage flag. B2 jobs read B2
+// (a 404 there is corruption: loud integrity failure, never masked as a
+// fallback); mixed jobs fall back per file to D1 chunks; legacy/absent
+// flags and unconfigured B2 read exactly the legacy D1 path. Every branch
+// funnels through reassembleFile, so size+sha checks are identical.
+export async function readSnapshotFileBytes(
+  env: B2SnapshotsEnv | undefined,
+  scope: { teamId: string; orgId: string; channelId: string },
+  jobId: string,
+  file: { path: string; sha256: string; byte_size: number },
+  storage: JobStorage,
+  d1Bytes: () => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  if (file.byte_size === 0) return reassembleFile(new Map(), file);
+  if (storage === "d1" || !env || !b2SnapshotsConfigured(env)) return d1Bytes();
+  const bytes = await b2GetSnapshotFile(env, b2ObjectKey(scope.teamId, scope.orgId, scope.channelId, jobId, file.path));
+  if (bytes) return reassembleFile(new Map([[file.path, [bytes]]]), file);
+  if (storage === "mixed") return d1Bytes();
+  throw new SecurityError(500, "agent_snapshot_integrity_failed");
 }
 async function getJob(db: D1Database, scope: TenantScope, id: string): Promise<Job> {
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new SecurityError(400, "invalid_job_id");
@@ -282,7 +442,7 @@ export async function startAgentSnapshot(db: D1Database, scope: TenantScope, con
   await db.prepare("INSERT INTO sf_agent_snapshot_job(id,team_id,org_id,channel_id,agent_name,status,state_json,created_at,updated_at) VALUES(?,?,?,?,?,'retrieving',?,?,?)").bind(id, ...scopeArgs(scope), agentName, JSON.stringify(state), now, now).run();
   return { jobId: id, agentName, status: "retrieving", retryAfterSeconds: 2 };
 }
-export async function advanceAgentSnapshot(db: D1Database, scope: TenantScope, conn: SalesforceConnection & { integrationUserId: string }, id: string) {
+export async function advanceAgentSnapshot(db: D1Database, scope: TenantScope, conn: SalesforceConnection & { integrationUserId: string }, id: string, env?: B2SnapshotsEnv) {
   const job = await getJob(db, scope, id);
   if (job.status !== "retrieving") return resultForJob(job);
   const now = Date.now(), lease = now + 300_000;
@@ -326,7 +486,7 @@ export async function advanceAgentSnapshot(db: D1Database, scope: TenantScope, c
       const path = validatePath(rawPath);
       if (path === "package.xml") continue;
       if (/^(classes|flows)\//.test(path)) throw new SecurityError(502, "excluded_metadata_returned");
-      await saveFile(db, scope, id, path, bytes);
+      await persistSnapshotFile(env, db, scope, id, path, bytes, state);
       const text = new TextDecoder().decode(bytes);
       if (path === `bots/${job.agent_name}.bot`) {
         state.versions.push(...arr<any>(parseXml(text)?.Bot?.botVersions).map(v => v.fullName).filter((v): v is string => typeof v === "string"));
@@ -362,7 +522,7 @@ export async function advanceAgentSnapshot(db: D1Database, scope: TenantScope, c
       if (state.queued.length) state.warnings.push("Dependency traversal limit reached.");
       if (!files.length) throw new SecurityError(502, "empty_agent_snapshot");
       status = state.warnings.length ? "incomplete" : "complete";
-      manifest = JSON.stringify({ schemaVersion: 1, integrationUserId: state.executionUserId, agentName: job.agent_name, orgId: scope.orgId, apiVersion: state.inventory.apiVersion, apiVersions: [...new Set(state.requested.map(m => m.apiVersion))], extractedAt: new Date().toISOString(), status, versions: [...new Set(state.versions)], components: state.requested, dependencies: [...new Map(state.edges.map(e => [JSON.stringify(e), e])).values()], excludedFlowApexReferences: [...new Set(state.excluded)], excludedStandardReferences: [...new Set(state.excludedStandard ?? [])], warnings: [...new Set(state.warnings)], files });
+      manifest = JSON.stringify({ schemaVersion: 1, integrationUserId: state.executionUserId, agentName: job.agent_name, orgId: scope.orgId, apiVersion: state.inventory.apiVersion, apiVersions: [...new Set(state.requested.map(m => m.apiVersion))], extractedAt: new Date().toISOString(), status, storage: snapshotStorageFlag(state), versions: [...new Set(state.versions)], components: state.requested, dependencies: [...new Map(state.edges.map(e => [JSON.stringify(e), e])).values()], excludedFlowApexReferences: [...new Set(state.excluded)], excludedStandardReferences: [...new Set(state.excludedStandard ?? [])], warnings: [...new Set(state.warnings)], files });
     }
     await db.prepare("UPDATE sf_agent_snapshot_job SET state_json=?,status=?,manifest_json=?,updated_at=? WHERE team_id=? AND org_id=? AND channel_id=? AND id=? AND lease_until=?").bind(JSON.stringify(state), status, manifest, Date.now(), ...scopeArgs(scope), id, lease).run();
     return resultForJob(await getJob(db, scope, id));
@@ -386,15 +546,20 @@ export async function advanceAgentSnapshot(db: D1Database, scope: TenantScope, c
   }
 }
 export async function agentSnapshotStatus(db: D1Database, scope: TenantScope, id: string) { return resultForJob(await getJob(db, scope, id)); }
-export async function downloadAgentSnapshot(db: D1Database, scope: TenantScope, id: string): Promise<Response> {
+export async function downloadAgentSnapshot(db: D1Database, scope: TenantScope, id: string, env?: B2SnapshotsEnv): Promise<Response> {
   const job = await getJob(db, scope, id);
   if (!["complete", "incomplete"].includes(job.status)) throw new SecurityError(409, "agent_snapshot_not_ready");
   const archive: Record<string, Uint8Array> = { "manifest.json": strToU8(job.manifest_json!) };
-  const chunks = await chunksForJob(db, scope.teamId, scope.orgId, scope.channelId, id);
+  const storage = manifestStorage(job.manifest_json);
+  let d1Chunks: Map<string, Uint8Array[]> | null = null;
+  const d1Bytes = async (file: { path: string; sha256: string; byte_size: number }) => {
+    if (!d1Chunks) d1Chunks = await chunksForJob(db, scope.teamId, scope.orgId, scope.channelId, id);
+    return reassembleFile(d1Chunks, file);
+  };
   for (const file of await filesForJob(db, scope, id)) {
-    archive[file.path] = await reassembleFile(chunks, file);
+    archive[file.path] = await readSnapshotFileBytes(env, scope, id, file, storage, () => d1Bytes(file));
   }
-  return new Response(zipSync(archive) as BodyInit, { headers: { "Content-Type": "application/zip", "Content-Disposition": `attachment; filename="${job.agent_name}-${id}.zip"`, "Cache-Control": "no-store" } });
+  return new Response(zipSync(archive, { level: 1 }) as BodyInit, { headers: { "Content-Type": "application/zip", "Content-Disposition": `attachment; filename="${job.agent_name}-${id}.zip"`, "Cache-Control": "no-store" } });
 }
 
 /** Channel-agnostic scope for session-source readers: org ids are globally
@@ -433,10 +598,38 @@ export async function listAgentSnapshotsForScope(db: D1Database, scope: AgentSco
 }
 export interface AgentSnapshotFile { path: string; sha256: string; byteSize: number; content: string }
 export interface AgentSnapshotPayload { agentName: string; jobId: string; sha: string; manifest: unknown; files: AgentSnapshotFile[] }
+/** Isolate-local snapshot result cache. Terminal jobs are immutable — the
+ * bytes for a (team, org, job) can never change — so a whole-payload cache
+ * is exact, not heuristic. Without it every turn re-fetches all files
+ * (37 serial B2 GETs + 74 edge-cache ops: proven live 20ms CPU and hung
+ * workers under fan-out). The winning-job lookup below stays live so a
+ * fresh extraction takes effect on its next turn; only the immutable
+ * per-job payload is cached. */
+const agentSnapshotCache = new Map<string, { expires: number; payload: AgentSnapshotPayload }>();
+const AGENT_SNAPSHOT_CACHE_TTL_MS = 5 * 60_000;
+const AGENT_SNAPSHOT_CACHE_MAX = 10;
+export function __resetAgentSnapshotCacheForTests(): void {
+  agentSnapshotCache.clear();
+}
+/** Bounded parallel map: 37 files fetch concurrently without stampeding
+ * B2 (or tripping its throttle) when many turns fan out at once. */
+async function mapPool<T, U>(items: T[], width: number, fn: (item: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(width, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+const SNAPSHOT_READ_WIDTH = 8;
 /** RPC-sized snapshot fetch: reassembles the latest ready job for one agent,
  * verifies per-file integrity exactly like the zip download, and returns
  * decoded text plus a content sha the caller keys its compile cache on. */
-export async function readAgentSnapshotForScope(db: D1Database, scope: AgentScope, agentName: string): Promise<AgentSnapshotPayload> {
+export async function readAgentSnapshotForScope(db: D1Database, scope: AgentScope, agentName: string, env?: B2SnapshotsEnv): Promise<AgentSnapshotPayload> {
   const { teamId, orgId } = requireAgentScope(scope);
   if (typeof agentName !== "string" || agentName.length === 0 || agentName.length > 255 || !/^[A-Za-z0-9_.-]+$/.test(agentName)) {
     throw new SecurityError(400, "invalid_agent_name");
@@ -445,20 +638,36 @@ export async function readAgentSnapshotForScope(db: D1Database, scope: AgentScop
     WHERE team_id=? AND org_id=? AND agent_name=? AND status IN ('complete','incomplete') ORDER BY created_at DESC LIMIT 1`)
     .bind(teamId, orgId, agentName).first<{ id: string; agent_name: string; status: string; manifest_json: string | null; channel_id: string }>();
   if (!job) throw new SecurityError(404, "agent_snapshot_not_found");
+  const cacheKey = `${teamId}|${orgId}|${job.id}`;
+  const now = Date.now();
+  const hit = agentSnapshotCache.get(cacheKey);
+  if (hit && hit.expires > now) return hit.payload;
   const files = (await db.prepare(`SELECT path, sha256, byte_size FROM sf_agent_snapshot_file
     WHERE team_id=? AND org_id=? AND channel_id=? AND job_id=? ORDER BY path`)
     .bind(teamId, orgId, job.channel_id, job.id).all<{ path: string; sha256: string; byte_size: number }>()).results;
   const total = files.reduce((n, f) => n + f.byte_size, 0);
   if (total > 512_000) throw new SecurityError(413, "agent_snapshot_too_large");
-  const out: AgentSnapshotFile[] = [];
   const decoder = new TextDecoder();
-  const chunks = await chunksForJob(db, teamId, orgId, job.channel_id, job.id);
-  for (const file of files) {
-    const bytes = await reassembleFile(chunks, file);
-    out.push({ path: file.path, sha256: file.sha256, byteSize: file.byte_size, content: decoder.decode(bytes) });
-  }
+  const storage = manifestStorage(job.manifest_json);
+  const fullScope = { teamId, orgId, channelId: job.channel_id };
+  // Single-flight D1 chunk fetch shared by the parallel file reads below
+  // (a lazy per-file memo would stampede N chunk queries under fan-out).
+  const d1ChunksP = storage === "b2" ? null : chunksForJob(db, teamId, orgId, job.channel_id, job.id);
+  const d1Bytes = async (file: { path: string; sha256: string; byte_size: number }) => {
+    return reassembleFile(await d1ChunksP!, file);
+  };
+  const out = await mapPool(files, SNAPSHOT_READ_WIDTH, async (file) => {
+    const bytes = await readSnapshotFileBytes(env, fullScope, job.id, file, storage, () => d1Bytes(file));
+    return { path: file.path, sha256: file.sha256, byteSize: file.byte_size, content: decoder.decode(bytes) };
+  });
   const sha = await sha256(new TextEncoder().encode(out.map(f => f.path + ":" + f.sha256).join("\n")));
-  return { agentName: job.agent_name, jobId: job.id, sha, manifest: job.manifest_json ? JSON.parse(job.manifest_json) : null, files: out };
+  const payload = { agentName: job.agent_name, jobId: job.id, sha, manifest: job.manifest_json ? JSON.parse(job.manifest_json) : null, files: out };
+  if (agentSnapshotCache.size >= AGENT_SNAPSHOT_CACHE_MAX) {
+    const oldest = agentSnapshotCache.keys().next();
+    if (!oldest.done) agentSnapshotCache.delete(oldest.value);
+  }
+  agentSnapshotCache.set(cacheKey, { expires: now + AGENT_SNAPSHOT_CACHE_TTL_MS, payload });
+  return payload;
 }
 
 /** Connect-time reconciliation: a retrieving job belongs to the registered
